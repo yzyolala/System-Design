@@ -1,640 +1,151 @@
-# 04. 规则配置、深挖设计与面试总结
+# 04. 规则配置、分布式设计与总结
 
-## 1. Step 3：Design Deep Dive
+## 1. 从高层架构进入深入设计
 
-高层设计通常还不够，需要回答：
+本节沿着书中的规则、共享状态、竞争条件、同步、性能和监控展开。下面的配置、脚本和容量算例为工程补充。
 
-- 限流规则如何创建？
-- 规则存储在哪里？
-- 如何处理被限流的请求？
-- 如何在分布式环境中限流？
-- 如何优化性能？
-- 如何监控限流效果？
-
-## 2. Rate Limiting Rules
-
-截图中提到，很多商业 rate limiting 组件支持开源或声明式规则。规则通常写在配置文件中并保存在磁盘或配置中心。
-
-规则例子：
+## 2. 规则配置与版本
 
 ```yaml
-domain: messaging
-descriptors:
-  - key: message_type
-    value: marketing
-    rate_limit:
-      unit: day
-      requests_per_unit: 5
+id: create_post_user_v1
+subject: authenticated_user
+operation: create_post
+algorithm: token_bucket
+capacity: 10
+refill_per_second: 2
+cost: 1
+on_limit: reject
 ```
 
-含义：
+这是概念配置，不对应某个产品的完整语法。规则应声明主体、操作、算法、额度、版本和超限动作。多个 API 共用预算时，应匹配同一个 operation group。
 
-- domain 是 `messaging`。
-- 限流维度是 `message_type = marketing`。
-- 每天最多 5 个 marketing messages。
+规则从配置中心发布到各节点本地快照。发布前校验参数，先 shadow（只统计不拒绝），再小范围启用。修改参数时要定义旧状态如何迁移：直接更换 key 会重置额度，可能产生额外突发。
 
-另一个例子：
+## 3. Redis 为什么常被采用
 
-```yaml
-domain: auth
-descriptors:
-  - key: auth_type
-    value: login
-    rate_limit:
-      unit: minute
-      requests_per_unit: 5
-```
-
-含义：
-
-- 认证场景。
-- 登录类型请求。
-- 每分钟最多 5 次 login。
-
-这种规则说明：规则通常不是写死在代码里，而是配置化。
-
-## 3. 图 4-12：高层 Rate Limiter 架构
-
-截图中图 4-12 展示了 rate limiter middleware 和后端存储的关系：
+Redis 提供低延迟状态访问、过期机制和原子操作。它是常见实现选择，并非分布式限流的唯一选择。配额预分配、本地所有者路由等方案也可以协调状态。
 
 ```mermaid
 flowchart TD
-    Client["Client"]
-    RL["Rate Limiter Middleware"]
-    Rules["Rules"]
-    Store[("Redis / Cache<br/>Counters / Buckets")]
-    API["API Servers"]
-
-    Client --> RL
-    RL --> Rules
-    RL --> Store
-    RL -- "Allowed" --> API
-    RL -- "Rejected" --> Client
+    P["配置中心"] --> R1["Limiter 1 的规则快照"]
+    P --> R2["Limiter 2 的规则快照"]
+    C1["请求"] --> R1
+    C2["请求"] --> R2
+    R1 --> S[("按 key 分片的共享状态")]
+    R2 --> S
+    R1 -- "获准" --> API["API"]
+    R2 -- "获准" --> API
 ```
 
-流程：
+## 4. 竞争条件与原子判断
 
-1. Client 发送请求到 rate limiter middleware。
-2. Rate limiter 从规则配置中读取适用规则。
-3. Rate limiter 从 Redis / cache 获取 counter。
-4. 如果未超过限制，请求进入 API servers。
-5. 如果超过限制，请求被拒绝。
-6. 如果未超过限制，counter 增加并保存回 Redis。
+限额 5，当前计数 4：两个实例先读后写，都可能认为还有一个名额。如果各自写回 5，既放过两次又丢失一次更新。
 
-## 4. Redis 中的限流状态
+解决方案是让“判断是否允许 + 更新状态”在同一个原子操作内完成。固定窗口也可以先执行原子 INCR，再根据返回值决定是否放行，但此时计数包含被拒绝的尝试，语义要说明。
 
-截图中提到，使用数据库保存 counter 不理想，因为访问磁盘慢。内存缓存更适合；Redis 是常见选择。
+以下固定窗口示例只计获准请求；key 已含窗口编号：
 
-Redis 在限流中的作用可以白话理解为：帮所有 API server 共享同一个计数器。
-
-真实系统通常有很多台服务器：
-
-```text
-API Server 1
-API Server 2  -> Redis 记录 user_123 请求了几次
-API Server 3
+```lua
+-- KEYS[1]: 带窗口编号的计数 key
+-- ARGV[1]: 正整数 limit
+-- ARGV[2]: 正整数 TTL 毫秒数，由可信服务端计算
+local count = tonumber(redis.call('GET', KEYS[1]) or '0')
+local limit = tonumber(ARGV[1])
+if count >= limit then
+    return {0, 0, redis.call('PTTL', KEYS[1])}
+end
+local next_count = redis.call('INCR', KEYS[1])
+if next_count == 1 then
+    redis.call('PEXPIRE', KEYS[1], ARGV[2])
+end
+return {1, limit - next_count, redis.call('PTTL', KEYS[1])}
 ```
 
-如果每台机器自己数，请求打到不同机器时，计数就乱了。Redis 很快，并且可以设置过期时间，所以常用来保存限流状态。
+TTL 应覆盖该窗口剩余有效时间，并留出必要的边界余量；在仍需使用计数时提前过期会重新放额。每个请求刷新 TTL 不能把自然窗口改成从最后一次请求起算的窗口。调用方应校验参数，并处理缺失 TTL 等异常状态。
 
-Redis 适合原因：
+Lua 能保证同一 Redis 执行范围内不被其他命令插入。它不自动提供跨分片事务、复制无丢失或跨地域强一致。[Redis INCR 文档](https://redis.io/docs/latest/commands/incr/)
 
-- 内存存储，速度快。
-- 支持过期时间。
-- 支持原子操作。
-- 支持 INCR。
-- 支持 EXPIRE。
+## 5. 多维度与共享预算
 
-常见操作：
+一个请求可能同时检查用户、租户和接口全局预算。如果要求“全部通过才扣减”，必须定义跨 key 的原子性。Redis Cluster 脚本访问多个 key 通常要求它们在同一 hash slot；将大量预算集中同槽又可能造成热点。
 
-```text
-INCR key
-EXPIRE key seconds
-```
+可以选择统一所有者负责联合判定，也可以逐层扣减并接受后层拒绝造成的额度损耗。后者偏保守，却不能声称全局事务。补偿返还还要防止超时、重试导致重复返还。
 
-例子：
+## 6. 热点、容量与多地域
 
-```text
-rate_limit:user:123:login:2026-07-03-10:01 -> 3
-```
+每请求访问共享存储，网络和热点 key 可能成为瓶颈。普通主体可按 key 分片；单个热门租户或全站总额度无法靠同一个 key 的普通分片直接扩展。
 
-固定窗口限流的 key 可能长这样：
+可引入本地粗限流，或向节点预分配一小批全局配额，减少远程检查。预分配必须考虑额度租约、节点崩溃、重分配和重复消费；异步汇总只能提供近似统计。
 
-```text
-key = rate_limit:user_123:2026-07-03-10:01
-value = 3
-expire = 60 秒
-```
+例如 100 万活跃主体、每主体 2 条桶规则，每份状态按 64 B **假设**估算，仅原始状态约 128 MB。真实 Redis key、对象、索引、复制等成本需单独测量。若滑动日志每主体保留 100 条记录，仅主体数相乘就达 1 亿条。
 
-每来一个请求，Redis 中的 value 加 1。如果超过阈值，就拒绝。
+跨地域逐请求同步会增加延迟。可将总预算切给不同地域，定义总和不超过全局预算，并处理闲置额度和再平衡；若选择最终一致方案，应量化允许的超发，不能声称仍严格全局准确。
 
-## 5. 请求通过或拒绝的流程
+## 7. 高可用与故障策略
 
-```mermaid
-flowchart TD
-    Req["Incoming request"]
-    Rule["Find matching rule"]
-    Key["Build rate limit key<br/>user / IP / API key / endpoint"]
-    Counter["Read counter from Redis"]
-    Check{"Counter < limit?"}
-    Inc["Increment counter<br/>Set / refresh expiry"]
-    API["Forward to API server"]
-    Reject["Return 429 Too Many Requests"]
+| 策略 | 行为 | 代价 |
+| --- | --- | --- |
+| Fail open | 状态不可用时放行 | 可能冲击后端或增加成本 |
+| Fail closed | 状态不可用时拒绝 | 正常请求也受影响 |
+| 本地降级 | 使用保守本地额度 | 可保留部分服务，不能保证原全局精度 |
 
-    Req --> Rule --> Key --> Counter --> Check
-    Check -- "Yes" --> Inc --> API
-    Check -- "No" --> Reject
-```
+按具体风险选择，不能只凭“支付/登录”名称决定。设置短超时和故障隔离，避免等待限流服务耗尽应用线程。存储故障不等于用户超额，不应统一伪装成 429，可按接口契约返回服务不可用等错误。
 
-## 6. 限流响应
+复制切换可能丢失最近的额度扣减；Lua 原子性无法解决这种持久性问题。严格预算应另行设计持久化、共识或额度所有权。
 
-当请求被限流时，常见返回：
+## 8. 超限响应、排队与重试
 
-```text
-HTTP/1.1 429 Too Many Requests
-Retry-After: 60
-X-RateLimit-Limit: 100
-X-RateLimit-Remaining: 0
-X-RateLimit-Reset: 1720000000
-```
+实时请求通常拒绝并给重试提示。若业务允许异步接收，应返回明确的任务状态，使用有界队列、超时、幂等和消费者限流。不能把同步超限请求无限留在队列。
 
-常见响应头：
+客户端参考 Retry-After，结合有上限的指数退避、随机抖动与重试预算。对有副作用的操作先保证幂等；超时不代表业务没有执行。[AWS：Timeouts, retries, and backoff with jitter](https://aws.amazon.com/builders-library/timeouts-retries-and-backoff-with-jitter/)
 
-- `X-RateLimit-Limit`：窗口内总额度。
-- `X-RateLimit-Remaining`：剩余额度。
-- `X-RateLimit-Reset`：额度重置时间。
-- `Retry-After`：多久后可以重试。
+## 9. 监控和验证
 
-## 7. Exceeding the Rate Limit
+观察放行/拒绝率、P95/P99 检查延迟、状态存储错误、降级次数、热点及规则版本。429 增加可能代表攻击、容量变化或误配置，要与业务成功率共同分析。
 
-当请求超过限流阈值时，API 通常返回 `429 Too Many Requests`。但是实际系统里，并不是所有超限请求都要立刻丢弃，也可以根据业务重要性延迟处理。
+指标标签不要无界加入 userId/IP；可用聚合指标和受控采样日志。验证至少覆盖：并发抢最后一个名额、窗口边界、空闲后突发、过期回收、配置切换和存储故障。
 
-例子：
+## 10. Hard 与 Soft Rate Limiting
 
-- 用户实时请求登录接口，超过限制后应该立即返回 429。
-- 某些订单处理任务可能因为系统过载被放入队列，稍后再处理。
-- 非核心后台任务可以被延迟。
+Hard limiting 对约定的上限直接执行拒绝；soft limiting 则可能允许约定范围内的临时超额、借用额度或提供宽限期。必须把“临时可以超多少、持续多久、如何恢复”写清楚。
 
-也就是说，超限策略可以是：
+不能简单把令牌桶等同于 soft limiting：若业务规则本来就是容量 B、补充速率 r，严格执行令牌桶仍然是严格执行这条规则。允许 burst 和违反规则是两个概念。
 
-- 直接拒绝。
-- 放入 message queue 稍后处理。
-- 降级处理。
-- 返回重试时间，让客户端稍后再试。
+## 11. 不同网络层的限流
 
-## 8. Rate Limiter Headers
+| 层级 | 可见信息与控制例子 | 主要边界 |
+| --- | --- | --- |
+| L3 网络层 | 按源 IP 控制包或字节速率 | 看不到认证用户和业务操作 |
+| L4 传输层 | 连接建立速率、并发连接数 | 无法直接表达用户发帖额度 |
+| L7 应用层 | HTTP 路由、API key、用户、租户 | 解析和认证需要资源，不能替代上游流量防护 |
 
-客户端需要知道自己是否被限流，以及还剩多少额度。截图中列出三个常见响应头：
+本章聚焦 L7 API 限流。大规模异常流量应分层拦截，否则请求尚未进入应用，网络或连接资源就可能已耗尽。
 
-### 8.1 X-RateLimit-Remaining
+## 12. 客户端怎样避免反复被限流
 
-表示当前窗口中还剩多少请求额度。
+- 缓存可复用的读取结果，合并允许合并的请求，减少无效轮询。
+- 在本地平滑请求，协调同一账号多个 worker 的调用预算。
+- 识别具体错误原因，遵守接口声明的 Retry-After 和配额语义。
+- 给重试设置次数、总时长与随机抖动；超出预算后向上层反馈失败。
 
-```text
-X-RateLimit-Remaining: 12
-```
+Stripe 的公开文档区分速率和并发限制，也区分整体及特定 endpoint 的限制。这可以用于理解生产接口的多层约束，不能据此宣称某种内部算法或某家公司的面试题频率。[Stripe 官方文档](https://docs.stripe.com/rate-limits)
 
-### 8.2 X-RateLimit-Limit
+## 13. 从设计到验证：检查表
 
-表示当前窗口中客户端最多能发多少请求。
+| 场景 | 应验证的行为 |
+| --- | --- |
+| 并发抢最后 1 个额度 | 在约定的原子范围内恰好只有 1 个获准 |
+| 固定窗口切换 | 只在窗口边界切换预算，不因空闲或重试提前重置 |
+| 滑动窗口恰好到期 | 与约定的开闭区间一致，例如删除 <= now-W 的记录 |
+| 长时间空闲后突发 | 令牌不超过桶容量，闲置状态回收不改变业务语义 |
+| 限流服务响应丢失 | 不盲目重试扣减，明确幂等或保守处理方式 |
+| 规则从宽变严 | 旧状态迁移与灰度版本不会额外生成预算 |
+| 状态存储故障 | 在超时预算内进入约定的降级策略，并有可观测信号 |
 
-```text
-X-RateLimit-Limit: 100
-```
+这些是验证设计语义的检查项，实际测试应注入可控时钟和并发屏障，避免依赖真实等待和偶然线程时序。
 
-### 8.3 X-RateLimit-Retry-After
+## 14. 本章复习重点
 
-表示被限流后需要等待多少秒才能再次请求而不被 throttled。
+需求语义决定算法；部署位置决定上下文和成本；原子操作决定并发准入是否正确；共享状态、故障策略与监控决定系统是否能在真实流量下工作。
 
-```text
-X-RateLimit-Retry-After: 60
-```
-
-有些系统也使用标准头：
-
-```text
-Retry-After: 60
-```
-
-## 9. 图 4-13：Detailed Design
-
-截图中的 detailed design 包含：
-
-- Rate limiter middleware。
-- Rules 存储在磁盘，worker 定期拉取规则并缓存。
-- Rate limiter 从 cache 读取 counters 和 last request timestamp。
-- 请求没被限流时转发到 API servers。
-- 请求被限流时可以返回 429，也可以进入 message queue 稍后处理。
-
-```mermaid
-flowchart TD
-    Client["Client"]
-    RL["Rate Limiter Middleware"]
-    API["API Servers"]
-    Cache[("Cache<br/>Counters / Timestamps")]
-    RulesDisk[("Rules on Disk")]
-    Worker["Worker<br/>periodically pulls rules"]
-    RulesCache["Rules Cache"]
-    MQ["Message Queue<br/>optional deferred processing"]
-    Reject["429 Too Many Requests"]
-
-    RulesDisk --> Worker --> RulesCache
-    Client --> RL
-    RL --> RulesCache
-    RL --> Cache
-    RL -- "not limited" --> API
-    RL -- "rate limited: option 1" --> Reject
-    RL -- "rate limited: option 2" --> MQ
-```
-
-处理逻辑：
-
-1. Rules 存在磁盘或配置中心。
-2. Worker 定期拉取 rules，放入 cache。
-3. 请求进入 rate limiter middleware。
-4. Middleware 从 rules cache 找到匹配规则。
-5. Middleware 从 Redis/cache 获取 counter 和 timestamp。
-6. 如果未超限，请求转发到 API servers，并更新 counter。
-7. 如果超限，返回 429 或放入 queue。
-
-## 10. 分布式环境的问题
-
-在分布式系统中，rate limiter middleware 可能有多个实例。
-
-问题：
-
-- 同一个用户的请求可能打到不同实例。
-- 如果每个实例本地计数，会绕过全局限制。
-- 多实例同时更新 counter，可能有竞态条件。
-
-解决：
-
-- 使用共享 Redis。
-- 使用原子操作。
-- 使用 Lua script 保证检查和递增原子化。
-- 使用分布式缓存集群提升吞吐。
-
-## 11. Race Condition 竞态条件
-
-限流判断通常有两个动作：
-
-1. 检查 counter 是否小于 limit。
-2. 如果小于，counter +1。
-
-如果这两个动作不是原子的，并发请求可能同时看到 counter 还没超限，然后一起通过，导致超额。
-
-白话例子：
-
-```text
-规则：最多 5 次
-Redis 当前计数：4
-
-请求 A 读 Redis：现在是 4，4 + 1 = 5，可以通过
-请求 B 读 Redis：现在也是 4，4 + 1 = 5，也可以通过
-
-实际结果：两个请求都通过，总数变成 6，已经超限
-```
-
-这就是竞争条件：多个请求同时读写同一个计数器，导致判断不准。
-
-解决方式：
-
-- Redis Lua script。
-- Atomic increment。
-- Transaction。
-- Compare-and-set。
-
-## 12. 图 4-14：竞态条件示例
-
-截图中举例：
-
-- Redis 中 counter 当前值是 3。
-- 两个请求几乎同时读取 counter。
-- 两个线程都认为 `counter + 1` 没有超过阈值。
-- 两个线程都把 counter 写回 4。
-- 实际上应该有一次写成 5 或其中一个被拒绝。
-
-```mermaid
-sequenceDiagram
-    participant R1 as Request 1
-    participant R2 as Request 2
-    participant Redis as Redis Counter
-
-    Note over Redis: Original counter = 3
-    R1->>Redis: read counter = 3
-    R2->>Redis: read counter = 3
-    R1->>Redis: check and increment -> 4
-    R2->>Redis: check and increment -> 4
-    Note over Redis: Lost update / incorrect counter
-```
-
-解决方式：
-
-- Redis Lua script：把读取、检查、递增放在同一个原子脚本中。
-- Redis transaction。
-- Atomic INCR + TTL。
-- CAS，但在高并发下可能重试较多。
-
-核心原则：
-
-```text
-检查 + 更新 必须原子化，不能分开执行。
-```
-
-## 13. Synchronization Issue 同步问题
-
-截图中提到，另一个分布式挑战是 synchronization。
-
-如果使用多个 rate limiter servers：
-
-- Client 1 可能访问 Rate Limiter 1。
-- Client 2 可能访问 Rate Limiter 2。
-- 如果每个 limiter 本地保存计数，就会出现不一致。
-
-## 14. 图 4-15：不同 Rate Limiter 之间状态不一致
-
-```mermaid
-flowchart TD
-    C1["Client 1"] --> RL1["Rate Limiter 1"]
-    C2["Client 2"] --> RL2["Rate Limiter 2"]
-    RL1 -. "local counter only" .-> Local1["Counter state 1"]
-    RL2 -. "local counter only" .-> Local2["Counter state 2"]
-```
-
-如果 Client 1 和 Client 2 属于同一个用户，但请求打到不同 limiter，本地 counter 不能反映全局请求数。
-
-白话例子：
-
-```text
-用户 A -> 限流器 1，限流器 1 觉得用户 A 请求了 3 次
-用户 A -> 限流器 2，限流器 2 觉得用户 A 请求了 3 次
-用户 A -> 限流器 3，限流器 3 觉得用户 A 请求了 3 次
-```
-
-每个限流器都觉得没超，但用户实际可能已经请求了 9 次。
-
-## 15. 图 4-16：使用集中式 Redis 解决同步问题
-
-截图中建议不要用 sticky session，因为它 neither scalable nor flexible。更好的方式是使用 centralized data store，例如 Redis。
-
-```mermaid
-flowchart TD
-    C1["Client 1"] --> RL1["Rate Limiter 1"]
-    C2["Client 2"] --> RL2["Rate Limiter 2"]
-    RL1 --> Redis[("Centralized Redis<br/>Counters / Buckets")]
-    RL2 --> Redis
-```
-
-优点：
-
-- 多个 rate limiter 共享同一份 counter。
-- 更容易水平扩展 limiter instances。
-- 避免 sticky session。
-
-缺点：
-
-- Redis 成为核心依赖。
-- Redis 需要高可用。
-- Redis 延迟会影响请求路径。
-
-## 16. Performance Optimization 性能优化
-
-Rate limiter 位于请求路径上，性能非常重要。
-
-截图中提到两个方向：
-
-### 16.1 多数据中心与边缘部署
-
-如果 rate limiter 部署在离用户很远的地方，延迟会很高。可以把 rate limiter 放到多个 data centers 或 edge servers。
-
-例如 Cloudflare 在全球有许多 edge servers，流量会自动路由到最近的 edge server 以降低延迟。
-
-```mermaid
-flowchart TD
-    UserNA["User North America"] --> EdgeNA["Nearest Edge / Rate Limiter"]
-    UserEU["User Europe"] --> EdgeEU["Nearest Edge / Rate Limiter"]
-    UserAS["User Asia"] --> EdgeAS["Nearest Edge / Rate Limiter"]
-    EdgeNA --> Origin["Origin / API"]
-    EdgeEU --> Origin
-    EdgeAS --> Origin
-```
-
-### 16.2 最终一致性同步
-
-第二个优化方向是同步数据时使用 eventual consistency model。如果要求所有节点强一致，延迟和复杂度会变高。
-
-对于很多限流场景，短暂误差可以接受：
-
-- 某个用户可能多通过几个请求。
-- 几秒后全局状态收敛。
-
-但对支付、风控等高风险接口，可能需要更强一致。
-
-## 17. Monitoring 监控
-
-截图中强调，rate limiter 上线后要持续收集 analytics data，检查它是否有效。
-
-重点监控：
-
-- Rate limiting algorithm 是否有效。
-- Rate limiting rules 是否有效。
-- 429 数量和比例。
-- 被限流最多的用户、IP、API key。
-- Rate limiter latency。
-- Redis latency / error rate。
-- Allow / reject ratio。
-- 每个 endpoint 的限流命中率。
-
-监控能帮助发现：
-
-- 规则设置太宽，限流没起作用。
-- 规则设置太严，正常用户被误伤。
-- 突发流量或攻击。
-- 客户端 bug 导致重复请求。
-- Redis 或 limiter 自身成为瓶颈。
-
-一个常见问题：最初设置的规则可能很有效，但随着流量增长，规则可能变得无效。例如 flash sale 期间，正常流量也可能被误判为异常。此时可能要动态调整 bucket size、refill rate 或阈值。
-
-## 18. 高可用与故障策略
-
-Rate limiter 自身也可能故障。
-
-需要决定：
-
-### 18.1 Fail Open
-
-限流器不可用时放行请求。
-
-优点：
-
-- 不影响正常用户。
-- 可用性高。
-
-缺点：
-
-- 攻击或突发流量可能打到后端。
-
-适合：
-
-- 普通业务接口。
-- 浏览商品。
-- 看评论。
-- 用户体验优先的读请求。
-
-### 18.2 Fail Closed
-
-限流器不可用时拒绝请求。
-
-优点：
-
-- 保护后端。
-
-缺点：
-
-- 正常用户也可能被拒绝。
-- 可用性变差。
-
-适合：
-
-- 登录。
-- 支付。
-- 验证码。
-- 风控。
-- 高风险或成本昂贵接口。
-
-真实系统通常按接口重要性选择：
-
-- 登录、支付等核心路径可能更偏 fail open 或降级。
-- 高风险、昂贵接口可能更偏 fail closed。
-
-## 19. Step 4：Wrap Up
-
-本章最后总结，rate limiter 的设计讨论了：
-
-- Algorithms
-- Data structures
-- Architecture
-- Performance optimization
-- Monitoring
-
-还可以补充几个面试加分点。
-
-### 19.1 Hard vs Soft Rate Limiting
-
-Hard rate limiting：
-
-- 请求数不能超过阈值。
-- 超过就拒绝。
-- 更严格。
-
-Soft rate limiting：
-
-- 请求可以短时间超过阈值。
-- 系统可能先允许 burst，然后慢慢收紧。
-- 对用户体验更友好。
-
-### 19.2 不同层级限流
-
-截图中提到本章只讨论 application layer，也就是 HTTP layer。
-
-实际上还可以在其他层限流：
-
-- Layer 3：IP 层限流。
-- Layer 4：Transport layer 限流。
-- Layer 7：Application / HTTP 层限流。
-
-本章重点是 HTTP API rate limiter。
-
-### 19.3 避免自己成为限流对象
-
-客户端也应该遵守最佳实践：
-
-- 使用 client cache，减少 API calls。
-- 理解并尊重 rate limit。
-- 不要在短时间内发送过多请求。
-- 对异常和 429 做退避重试。
-- 给重试逻辑加 backoff。
-
-## 20. 面试回答顺序
-
-如果面试官问“设计一个 API Rate Limiter”，可以按这个顺序回答。
-
-第一步，问需求：
-
-```text
-按 userId 限流，还是按 IP / API key / deviceId 限流？
-限流规则是多少？每秒、每分钟、每天？
-是否需要支持分布式？
-被限流后直接拒绝，还是排队稍后处理？
-```
-
-第二步，说高层架构：
-
-```text
-请求先经过 API Gateway / Rate Limiter Middleware。
-限流器根据 userId / IP / API key 生成限流 key。
-然后去 Redis 查询和更新计数。
-如果没超过限制，请求转发到后端。
-如果超过限制，返回 HTTP 429。
-```
-
-第三步，说算法：
-
-```text
-普通 API 限流可以用令牌桶或滑动窗口计数器。
-令牌桶允许短时间突发，适合大多数 API。
-滑动窗口计数器比固定窗口更平滑，内存也比滑动窗口日志低。
-登录防刷这种要求准确的场景，可以用滑动窗口日志。
-```
-
-第四步，说分布式问题：
-
-```text
-多台服务器必须共享限流状态，所以用 Redis。
-检查和增加计数要原子化，可以用 Redis Lua script。
-```
-
-第五步，说异常处理：
-
-```text
-超限返回 429，并带 Retry-After。
-Redis 挂了时，普通接口可以 fail open，敏感接口可以 fail closed。
-```
-
-## 21. 简洁背诵版
-
-> 我会把限流器放在 API Gateway 或服务端 middleware。请求进来后，根据 userId、IP 或 API key 生成限流 key。限流状态存在 Redis 里，因为系统是分布式的，多台服务需要共享计数。普通 API 我会选择令牌桶或滑动窗口计数器。令牌桶支持短时间突发，滑动窗口计数器在准确性和内存之间比较平衡。如果超过限制，返回 HTTP 429，并带上 Retry-After。为避免并发竞争，检查和更新计数需要原子化，比如使用 Redis Lua 脚本。如果 Redis 出故障，普通接口可以 fail open，安全敏感接口可以 fail closed。
-
-这段已经可以作为系统设计面试里的简洁回答。
-
-核心一句话：
-
-> 请求先进限流器，限流器查 Redis 看这个用户有没有超额；没超就放行，超了就返回 429。
-
-## 22. 面试回答模板
-
-如果面试官问“设计一个 API rate limiter”，可以这样回答：
-
-> 我会先确认限流范围：是服务端 API rate limiter，支持按 user ID、IP、API key、endpoint 等维度限流。需求上要保证低延迟、内存效率、分布式限流、异常处理和高容错。高层设计上，我会把 rate limiter 放在 API gateway 或 server-side middleware，所有请求先经过限流器。限流器读取规则配置，根据请求生成限流 key，然后在 Redis 中读取并更新 counter 或 bucket 状态。如果未超限，请求转发给 API server；如果超限，返回 HTTP 429，并带上 X-RateLimit-Remaining、X-RateLimit-Limit、Retry-After 等响应头。算法上，普通 API 我会优先考虑 token bucket 或 sliding window counter；token bucket 允许短时间突发，sliding window counter 在准确性和内存之间比较平衡。登录防刷这类要求准确的场景，可以用 sliding window log。分布式环境中要使用共享存储和原子操作，比如 Redis Lua script，避免 race condition；多个 limiter 实例通过 centralized Redis 同步状态，避免 sticky session。Redis 或限流器故障时，普通接口可以 fail open，安全敏感接口可以 fail closed。性能上可以把 limiter 部署到多个数据中心或 edge，并用最终一致性降低同步成本。最后要监控 429 比例、规则命中、Redis 延迟和限流器自身延迟。
-
-## 23. 最终复习重点
-
-- Rate limiter 控制单位时间内允许的请求数量。
-- 限流对象可以是 user、IP、device、API key、endpoint。
-- 服务端或 API Gateway 限流比客户端限流可靠。
-- 超限常返回 HTTP 429。
-- Token bucket 通用且允许 burst。
-- Leaky bucket 输出平滑。
-- Fixed window 简单但边界可能突刺。
-- Sliding window log 精确但耗内存。
-- Sliding window counter 是准确性和内存之间的折中。
-- 分布式限流要用共享存储和原子操作。
-- Redis 常用于保存 counter / bucket 状态。
-- 限流器也要考虑故障策略、监控和规则配置。
-- Rate limit headers 帮助客户端理解剩余额度和重试时间。
-- Race condition 要用原子操作解决。
-- 多 limiter 实例要通过集中式存储同步状态。
-- 性能优化可以靠边缘部署、多数据中心和最终一致性。
-- Wrap up 时可以补充 hard/soft limiting、不同网络层限流和客户端最佳实践。
-- Redis 的作用是让多台服务器共享同一份限流计数。
-- 面试回答可以按：需求、架构、算法、分布式、异常处理 5 步展开。
+[对应面试题与答案](04-rules-deep-dive-and-summary-interview-questions.md)
