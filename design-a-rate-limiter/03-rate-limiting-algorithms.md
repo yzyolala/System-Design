@@ -1,463 +1,122 @@
 # 03. 限流算法详解
 
-## 1. 常见限流算法
+## 1. 五种算法如何比较
 
-截图中列出常见算法：
+五种算法对应不同的速率约束，不能脱离时间语义简单排“准确性”。
 
-- Token bucket
-- Leaking bucket
-- Fixed window counter
-- Sliding window log
-- Sliding window counter
+| 算法 | 保存的状态 | 控制的行为 | 主要代价 |
+| --- | --- | --- | --- |
+| Token bucket | 令牌数、更新时间 | 长期速率 + 有限突发 | 不保证任意窗口最多 L 次 |
+| Leaky bucket（排队整形） | 有界队列、出队调度 | 平滑放行 | 等待时间和队列内存 |
+| Fixed window | 当前窗口计数 | 每个固定窗口配额 | 边界附近可集中放行 |
+| Sliding window log | 获准请求的时间戳 | 严格滚动窗口配额 | 每请求日志与清理成本 |
+| Sliding window counter | 当前和前一窗口计数 | 加权近似滚动计数 | 分布不均时有估算误差 |
 
-每个算法都有优缺点，面试中不一定要全部实现，但要能解释适用场景和 trade-off。
+## 2. Token Bucket：允许有限突发
 
-## 2. 五个算法一句话抓重点
-
-如果先不看公式，可以这样理解：
-
-- Token bucket：系统按固定速度发“通行券”，请求来了要拿券，有券就过，没券就拒。
-- Leaky bucket：请求先排队，系统按固定速度处理，队列满了就拒。
-- Fixed window counter：每个固定时间段数请求数，超过就拒。
-- Sliding window log：记录每个请求的精确时间，看最近一段时间内是否超限。
-- Sliding window counter：固定窗口的改良版，用当前窗口加上一窗口的一部分来估算当前滑动窗口内请求数。
-
-最容易混的是 token bucket 和 leaky bucket：
-
-- Token bucket 允许突发：只要之前攒了 token，短时间内多个请求可以一起通过。
-- Leaky bucket 不喜欢突发：请求排队后按固定速度放行，后端看到的是平滑流量。
-
-## 3. 五个算法核心对比
-
-假设规则都是“每分钟最多 100 次请求”。
-
-| 算法 | 怎么判断 | 能否处理突发 | 准确性 | 内存 | 适合场景 |
-|---|---|---|---|---|---|
-| Token bucket | 桶里有没有 token | 可以 | 中高 | 低 | 普通 API 限流，允许短时间突发 |
-| Leaky bucket | 队列满不满 | 不太允许，会排队匀速处理 | 中 | 低 | 保护下游服务，希望请求匀速进入 |
-| Fixed window counter | 当前固定窗口计数是否超过限制 | 窗口边界会放大突发 | 较低 | 很低 | 要求不严格、实现简单优先 |
-| Sliding window log | 最近 N 秒内精确请求数是否超过限制 | 控制严格 | 最高 | 高 | 登录防刷、安全风控、金融接口 |
-| Sliding window counter | 当前窗口 + 上一窗口加权估算 | 比固定窗口好 | 中高 | 低 | 工程上常用的准确性和性能折中 |
-
-选型口诀：
-
-- 最简单：fixed window counter。
-- 最准确：sliding window log。
-- 准确和省内存折中：sliding window counter。
-- 允许短时间突发：token bucket。
-- 强制稳定处理速度：leaky bucket。
-
-## 4. Token Bucket Algorithm
-
-Token bucket 是最常用的限流算法之一，很多互联网公司使用它，例如 Amazon 和 Stripe。
-
-核心思想：
-
-- 有一个 bucket，容量固定。
-- 系统按照固定速率往 bucket 里放 tokens。
-- 每个请求到来时消耗一个 token。
-- 如果 bucket 里有 token，请求通过。
-- 如果没有 token，请求被拒绝。
-- bucket 满了以后，多余 token 会溢出，不再增加。
-
-## 5. 图 4-4：Token Bucket 基本模型
-
-```mermaid
-flowchart TD
-    Refill["Refill tokens periodically"] --> Bucket[("Token Bucket<br/>capacity = N")]
-    Req["Incoming request"] --> Check{"Enough tokens?"}
-    Bucket --> Check
-    Check -- "Yes: consume 1 token" --> Pass["Request goes through"]
-    Check -- "No tokens" --> Drop["Request is dropped"]
-```
-
-## 6. 图 4-5：Token Bucket 请求处理流程
-
-```mermaid
-flowchart LR
-    Requests["Requests"] --> Check{"Bucket has tokens?"}
-    Refill["Refiller"] --> Bucket[("Token Bucket")]
-    Bucket --> Check
-    Check -- "Yes, consume token" --> Forward["Forward requests"]
-    Check -- "No" --> Drop["Drop requests"]
-```
-
-## 7. 图 4-6：Token Bucket 示例
-
-截图中例子：
-
-- Bucket size = 4。
-- Refill rate = 4 tokens / minute。
-
-过程：
-
-1. 开始有 4 个 tokens，请求通过并消耗 tokens。
-2. 如果短时间内来了 3 个请求，消耗 3 个 tokens。
-3. 如果 bucket 里没有 token，请求被拒绝。
-4. 每分钟补充 4 个 tokens。
-
-```mermaid
-sequenceDiagram
-    participant R as Requests
-    participant B as Bucket size 4
-    participant API as API
-
-    Note over B: Start with 4 tokens
-    R->>B: 3 requests
-    B-->>API: 3 pass, consume 3 tokens
-    Note over B: 1 token left
-    R->>B: 2 more requests
-    B-->>API: 1 pass
-    B-->>R: 1 dropped
-    Note over B: Refill 4 tokens per minute, capped at 4
-```
-
-## 8. Token Bucket 参数
-
-Token bucket 有两个关键参数：
-
-### 6.1 Bucket Size
-
-Bucket size 是 bucket 能容纳的最大 token 数量。
-
-它决定允许多少短时间 burst。
-
-例如：
-
-- bucket size = 4，最多可以瞬间通过 4 个请求。
-- bucket size = 100，允许更大的突发流量。
-
-### 6.2 Refill Rate
-
-Refill rate 是系统每秒或每分钟放入 bucket 的 token 数量。
-
-它决定长期平均速率。
-
-例如：
-
-- 4 tokens / minute。
-- 100 tokens / second。
-
-## 9. 需要多少个 Bucket
-
-Bucket 数量取决于限流规则。
-
-例子：
-
-- 如果按 user 限流，每个 user 一个 bucket。
-- 如果按 IP 限流，每个 IP 一个 bucket。
-- 如果按 endpoint 限流，每个 endpoint 一个 bucket。
-- 如果一个用户对多个 API 有不同限额，可以为不同 API 建不同 bucket。
-
-截图中例子：
-
-- 用户每天最多发 1 post。
-- 用户每天最多加 150 friends。
-- 每个用户需要 2 个 buckets。
-
-## 10. Token Bucket 优缺点
-
-优点：
-
-- 算法简单。
-- 内存效率较好。
-- 允许短时间 burst。
-- 适合大多数 API 限流场景。
-
-缺点：
-
-- 需要调两个参数：bucket size 和 refill rate。
-- 参数设置不好会造成过松或过严。
-
-一句话总结：Token bucket 管的是“有没有额度”。如果之前没用完额度，额度可以攒起来，所以它允许短时间突发，但长期平均速率仍然被 refill rate 控制。
-
-适合：
-
-- 普通 API 调用。
-- 消息发送。
-- 上传接口。
-- 用户偶尔集中发请求也可以接受的场景。
-
-## 11. Leaky Bucket Algorithm
-
-Leaky bucket 和 token bucket 类似，但工作方式不同。
-
-核心思想：
-
-- 请求进入一个 queue。
-- queue 以固定速率流出请求。
-- 如果 queue 满了，新请求被丢弃。
-
-它像一个漏水的桶：水可以突发进入桶，但流出速度固定。
-
-## 12. 图 4-7：Leaky Bucket 工作流程
-
-```mermaid
-flowchart LR
-    Req["Requests"] --> Full{"Bucket / Queue full?"}
-    Full -- "Yes" --> Drop["Drop requests"]
-    Full -- "No" --> Queue["Queue"]
-    Queue -- "Processed at fixed rate" --> Worker["Requests processed"]
-```
-
-## 13. Leaky Bucket 参数
-
-Leaky bucket 有两个关键参数：
-
-### 11.1 Bucket Size
-
-队列大小，决定最多可以排队多少请求。
-
-### 11.2 Outflow Rate
-
-固定处理速率，决定每秒或每分钟处理多少请求。
-
-## 14. Leaky Bucket 优缺点
-
-优点：
-
-- 内存效率高，因为 queue 大小固定。
-- 请求按固定速率处理。
-- 适合需要稳定输出速率的场景。
-
-缺点：
-
-- 突发流量会填满队列，旧请求如果不能及时处理，新的请求会被限流。
-- 参数有两个，调参不容易。
-- 可能增加请求等待时间。
-
-一句话总结：Leaky bucket 管的是“匀速处理”。它会把突发请求削平，让后端按固定速度接收请求。
-
-适合：
-
-- 后端不能承受突发流量。
-- 必须匀速处理的场景。
-- 支付、写数据库、调用脆弱下游服务等保护性限流。
-
-## 15. Fixed Window Counter Algorithm
-
-Fixed window counter 把时间切成固定窗口，每个窗口维护一个 counter。
-
-规则：
-
-- 每个窗口开始时 counter 重置为 0。
-- 每个请求到来时 counter +1。
-- 如果 counter 小于等于阈值，请求通过。
-- 如果 counter 超过阈值，请求被拒绝。
-
-## 16. 图 4-8 / 4-9：Fixed Window 示例
-
-例子：
-
-- 每分钟最多 3 个请求。
-- 每个分钟窗口独立计数。
-- 超过 3 个的请求被拒绝。
-
-```mermaid
-flowchart LR
-    W1["1:00:00 - 1:00:59<br/>allowed up to 3"]
-    W2["1:01:00 - 1:01:59<br/>allowed up to 3"]
-    W3["1:02:00 - 1:02:59<br/>allowed up to 3"]
-
-    W1 --> W2 --> W3
-```
-
-固定窗口的问题在边界处最明显：
-
-- 1:00:58 到 1:00:59 通过 3 个请求。
-- 1:01:00 到 1:01:01 又通过 3 个请求。
-- 2 秒内实际通过了 6 个请求。
-
-这会形成 burst。
-
-## 17. Fixed Window 优缺点
-
-优点：
-
-- 内存效率高。
-- 容易理解。
-- 实现简单。
-- 适合某些粗粒度限流。
-
-缺点：
-
-- 窗口边界可能出现流量突刺。
-- 在窗口边缘通过的请求可能超过期望速率。
-
-一句话总结：Fixed window 简单、省内存，但不看真实最近 60 秒，只看自然窗口，所以窗口边界会放过过多请求。
-
-适合：
-
-- 要求不严格。
-- 实现简单优先。
-- 粗粒度限流。
-
-## 18. Sliding Window Log Algorithm
-
-Sliding window log 记录每个请求的 timestamp。
-
-流程：
-
-1. 新请求到达。
-2. 删除所有已经过期的 timestamps。
-3. 统计当前窗口内的 timestamps 数量。
-4. 如果数量小于限制，请求通过，并把当前 timestamp 加入 log。
-5. 如果数量达到限制，请求被拒绝。
-
-## 19. 图 4-10：Sliding Window Log 示例
-
-假设允许每分钟 2 个请求。
-
-```mermaid
-sequenceDiagram
-    participant R as Request
-    participant Log as Timestamp Log
-    participant API as API
-
-    R->>Log: New request at 1:00:01
-    Log->>Log: Remove timestamps older than 1 minute
-    Log->>Log: Count timestamps in window
-    alt Count < limit
-        Log->>Log: Add timestamp
-        Log-->>API: Allow
-    else Count >= limit
-        Log-->>R: Reject
-    end
-```
-
-## 20. Sliding Window Log 优缺点
-
-优点：
-
-- 非常准确。
-- 没有 fixed window 的边界突刺问题。
-
-缺点：
-
-- 内存消耗大。
-- 即使请求被拒绝，timestamp 可能仍需要存储或检查。
-- 高流量场景下日志量很大。
-
-一句话总结：Sliding window log 最精确，因为它真的检查“最近 N 秒”内发生了多少请求。
-
-适合：
-
-- 登录防刷。
-- 安全风控。
-- 金融接口。
-- 任何非常需要准确限流的场景。
-
-## 21. Sliding Window Counter Algorithm
-
-Sliding window counter 是 fixed window counter 和 sliding window log 的混合方案。
-
-核心思想：
-
-- 使用当前窗口和上一个窗口的计数。
-- 根据当前窗口经过的比例，对上一个窗口的计数加权。
-- 估算当前滑动窗口内的请求数量。
-
-公式：
+令牌桶像存放通行券的盒子：按速率 r 补充，最多存 B 个，每次请求消费 c 个。以下采用连续补充、按请求惰性计算的模型：
 
 ```text
-estimated_count =
-  previous_window_count * overlap_ratio
-  + current_window_count
+elapsed = max(0, now - last_refill)
+tokens = min(B, tokens + elapsed * r)
+last_refill = max(now, last_refill)
+if tokens >= c:
+    tokens -= c
+    allow
+else:
+    reject
 ```
 
-截图中的例子：
+补充、检查和扣减必须作为同一原子操作。生产实现还要处理时间来源、精度和状态回收。
 
-- 限制：每分钟最多 7 个请求。
-- 前一分钟有 5 个请求。
-- 当前分钟到达 30% 位置。
-- 当前分钟有 3 个请求。
+例如 B=4，r=4/minute，初始满桶：同时来 5 个单位成本请求，4 个通过，1 个拒绝。15 秒后补出 1 个令牌。若实现为整批周期补充，边界行为会不同，应明确模型。
 
-计算：
-
-```text
-5 * 70% + 3 = 6.5
-```
-
-根据实现可以向下取整为 6，因此请求通过。
-
-## 22. 图 4-11：Sliding Window Counter 示例
+任意长度 t 的区间内，连续模型的准入成本上界为 B+r×t；长期平均趋近 r。它不会保证“任意 60 秒最多 4 次”。
 
 ```mermaid
 flowchart LR
-    Prev["Previous window<br/>5 requests"]
-    Curr["Current window<br/>3 requests<br/>30% elapsed"]
-    Calc["Estimated count<br/>5 * 70% + 3 = 6.5"]
-    Decision{"<= 7?"}
-    Pass["Allow"]
-    Reject["Reject"]
-
-    Prev --> Calc
-    Curr --> Calc
-    Calc --> Decision
-    Decision -- "Yes" --> Pass
-    Decision -- "No" --> Reject
+    R["请求"] --> F["计算经过时间并补充令牌"]
+    F --> C{"令牌足够？"}
+    C -- "是" --> D["扣减并放行"]
+    C -- "否" --> X["拒绝并计算等待提示"]
 ```
 
-## 23. Sliding Window Counter 优缺点
+优点是状态少且支持 burst；代价是必须同时选择容量与补充速率。无须为每个用户启动补充线程。
 
-优点：
+## 3. Leaky Bucket：平滑放行
 
-- 平滑 fixed window 的突刺。
-- 内存效率好。
-- 容易理解。
-- 比 sliding window log 更省内存。
+这里采用书中有界队列模型：请求先入队，调度器按固定速率放行，队列满后拒绝新请求。
 
-缺点：
+若队列前面有 20 个请求，放行速率为 10/s，仅排队就约需 2 秒，还未计入业务处理。必须限制队列长度、等待时间，并处理取消和超时。
 
-- 只是近似值，不是绝对精确。
-- 对流量分布有假设，某些场景会有误差。
+```mermaid
+flowchart LR
+    R["突发请求"] --> C{"队列有空位？"}
+    C -- "是" --> Q["有界队列"]
+    C -- "否" --> X["拒绝"]
+    Q -- "按节奏放行" --> A["后端"]
+```
 
-一句话总结：Sliding window counter 比 fixed window 更平滑，比 sliding window log 更省内存，是很多工程场景中的折中方案。
+它平滑的是准入节奏，不保证后端完成节奏。另有基于虚拟水位/时间的 meter 实现，可直接拒绝超量请求，不一定实际保存请求队列。
 
-适合：
+## 4. Fixed Window Counter：简单但有边界突发
 
-- 大多数通用限流。
-- 希望准确性比 fixed window 更好。
-- 但又不想保存每个请求 timestamp。
+将时间划分为长度 W 的窗口，窗口编号为 `floor(now/W)`。每个 key 在每个窗口内最多准入 L 次。
 
-## 24. 面试中怎么选算法
+例如限制每自然分钟 100 次，12:00:59.9 放行 100 次，12:01:00.1 又放行 100 次。固定窗口规则得到满足，但很短的时间内可通过 200 次，因此不满足严格滚动窗口规则。
 
-如果面试官问“设计一个 API rate limiter”，一个稳妥回答是：
+每个活跃主体保存少量计数，适合粗粒度配额；并发判断、计数和过期设置仍需正确实现。
 
-- 普通 API 限流：优先考虑 token bucket，因为它支持一定突发，同时控制长期平均速率。
-- 希望任意时间窗口内比较公平：考虑 sliding window counter。
-- 极高精度场景：考虑 sliding window log，但要说明内存成本高。
-- 后端必须匀速处理：选择 leaky bucket。
-- 简单限流或低风险内部接口：fixed window counter 可以接受。
+## 5. Sliding Window Log：严格统计最近 W 秒
 
-最常被考的点：
+明确窗口为 `(now-W, now]`，只记录获准请求：
 
-- Token bucket。
-- Sliding window counter。
-- Redis 实现。
-- HTTP 429。
-- 分布式环境中的共享计数和原子操作。
+1. 删除时间戳小于等于 `now-W` 的记录。
+2. 剩余条数小于 L 时，插入本次请求并允许。
+3. 否则拒绝，不插入。
 
-一句话背诵：
+Redis 可以用有序集合，score 为时间戳，member 为唯一请求标识。不能只用时间戳作 member，否则同一时刻的多个请求可能互相覆盖。清理、统计、判定、插入要原子执行。
 
-> 令牌桶管“有没有额度”，漏桶管“匀速处理”，固定窗口简单但边界不准，滑动窗口日志最精确但费内存，滑动窗口计数器是工程上常用的折中。
+这种计数口径下每 key 最多保存 L 条有效记录，整体状态仍约随活跃 key 数 × L 增长。若需求统计所有尝试，包括拒绝请求，应另定存储边界和防内存攻击策略。
 
-## 25. 算法对比
+## 6. Sliding Window Counter：低内存近似
 
-| 算法 | 优点 | 缺点 | 适合场景 |
-|---|---|---|---|
-| Token bucket | 简单、省内存、允许 burst | 需要调 bucket size 和 refill rate | 通用 API 限流 |
-| Leaky bucket | 输出平滑、固定处理速率 | burst 时排队或丢弃，可能增加延迟 | 需要稳定处理速率 |
-| Fixed window | 简单、省内存 | 窗口边界会突刺 | 粗粒度限流 |
-| Sliding window log | 准确 | 耗内存 | 精确限流、低流量 |
-| Sliding window counter | 平滑、省内存 | 近似估算 | 大多数需要折中的场景 |
+两窗口加权模型：
 
-## 26. 面试复习点
+```text
+alpha = 当前窗口已经经过的时间 / W
+estimate = previous_count * (1-alpha) + current_count
+允许条件：estimate + 本次成本 <= L
+```
 
-- Token bucket 最常用，允许 burst。
-- Leaky bucket 输出速率固定。
-- Fixed window 简单，但窗口边界有突刺。
-- Sliding window log 准确但耗内存。
-- Sliding window counter 在准确性和内存之间折中。
-- 算法选择要结合业务能否接受 burst、是否要求精确、系统流量规模和内存限制。
-- 面试不会要求死背五个算法，而是看你能不能根据业务场景选合适方案。
+本例 `current_count` 不包含当前待判定请求。前窗口 5 次，本窗口已获准 3 次，窗口过去 30%，L=7：
+
+```text
+estimate = 5 * 0.7 + 3 = 6.5
+加入本次后 = 7.5 > 7
+所以拒绝
+```
+
+不要直接向下取整后放行，否则改变约定的阈值语义。若某个教学示例中的当前窗口计数已经包含本次请求，比较式则不同，必须写清楚。
+
+加权隐含上窗口请求分布近似均匀。若请求集中在窗口头部或尾部，可能误拒或多放；它没有普遍适用的极小误差保证。
+
+## 7. 算法怎么选
+
+- 通用 API、允许突发：令牌桶。
+- 明确按自然分钟/自然日配额：固定窗口，注意时区和边界。
+- 严格任意最近 W 秒最多 L 次：滑动日志，评估内存和吞吐。
+- 接受滚动统计近似、希望节约状态：滑动计数器。
+- 后台任务需要平滑进入下游：漏桶整形，配置有界等待。
+
+“安全接口”或“支付接口”不自动决定算法。还要看是否严格滚动计数、拒绝代价、并发约束和可容忍的突发。
+
+## 8. 面试复习点
+
+- 令牌桶控制 B+r×t 包络；漏桶队列控制放行节奏。
+- 固定窗口的边界突发与实现 bug 是不同问题。
+- 滑动日志必须定义边界、唯一 member、拒绝是否记账。
+- 加权滑动计数器是近似模型，应说明新请求是否计入。
+- 每种算法都要交代状态大小、原子更新和清理方式。
+
+[对应面试题与答案](03-rate-limiting-algorithms-interview-questions.md)
